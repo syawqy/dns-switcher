@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>DnsSwitcher</AssemblyName>
+    <RootNamespace>DnsSwitcher</RootNamespace>
+    <Version>1.0.0</Version>
+    <Description>Lightweight Windows DNS Switcher (Automatic / DHCP and AdGuard DNS)</Description>
+  </PropertyGroup>
+
+</Project>
