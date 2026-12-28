@@ -79,7 +79,7 @@ public static class DnsService
         {
             if (v4Key is not null)
             {
-                configuredV4 = ParseAddressList(v4Key.GetValue("NameServer") as string);
+                configuredV4 = ReadConfiguredDnsFromInterfaceKey(v4Key, "DhcpNetworkHint");
                 dhcpV4 = ParseAddressList(v4Key.GetValue("DhcpNameServer") as string);
             }
         }
@@ -89,11 +89,11 @@ public static class DnsService
         {
             if (v6Key is not null)
             {
-                configuredV6 = ParseAddressList(v6Key.GetValue("NameServer") as string);
+                configuredV6 = ReadConfiguredDnsFromInterfaceKey(v6Key, "DhcpV6NetworkHint");
             }
         }
 
-        var isAutomatic = configuredV4.Length == 0;
+        var isAutomatic = configuredV4.Length == 0 && configuredV6.Length == 0;
         var effectiveV4 = configuredV4.Length > 0 ? configuredV4 : dhcpV4;
 
         if (effectiveV4.Length == 0)
@@ -116,20 +116,32 @@ public static class DnsService
     public static async Task<(bool Success, string Message)> ApplyPresetAsync(AdapterInfo adapter, DnsPreset preset)
     {
         var quotedName = adapter.Name.Replace("\"", string.Empty);
+        var psName = adapter.Name.Replace("'", "''");
 
         if (preset.IsAutomatic)
         {
+            ClearProfileDnsRegistry(adapter.Guid, clearNameServerToo: true);
+
+            // Reset via Windows 11 DnsClient CIM stack (mirrors Windows Settings "Automatic (DHCP)").
+            var cimResult = await RunProcessAsync(
+                "powershell.exe",
+                $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"Set-DnsClientServerAddress -InterfaceAlias '{psName}' -ResetServerAddresses\"");
+
             var v4Result = await RunProcessAsync("netsh", $"interface ipv4 set dnsservers name=\"{quotedName}\" source=dhcp");
-            if (!v4Result.Success)
-            {
-                return (false, $"Gagal mengubah IPv4 ke DHCP: {v4Result.Output}");
-            }
 
             // Best-effort IPv6 reset; ignore failure when IPv6 is disabled on the adapter.
             await RunProcessAsync("netsh", $"interface ipv6 set dnsservers name=\"{quotedName}\" source=dhcp");
+
+            if (!cimResult.Success && !v4Result.Success)
+            {
+                var detail = string.IsNullOrWhiteSpace(v4Result.Output) ? cimResult.Output : v4Result.Output;
+                return (false, $"Gagal mengubah DNS ke Automatic (DHCP): {detail}");
+            }
         }
         else
         {
+            ClearProfileDnsRegistry(adapter.Guid, clearNameServerToo: false);
+
             var v4Primary = await RunProcessAsync(
                 "netsh",
                 $"interface ipv4 set dnsservers name=\"{quotedName}\" source=static address={preset.Ipv4Primary} validate=no");
@@ -168,9 +180,80 @@ public static class DnsService
         }
 
         var flush = await FlushDnsAsync();
+        await Task.Delay(250);
+
         return flush.Success
             ? (true, $"Berhasil beralih ke {preset.Name} (DNS cache dibersihkan).")
             : (true, $"Berhasil beralih ke {preset.Name}.");
+    }
+
+    private static string[] ReadConfiguredDnsFromInterfaceKey(RegistryKey key, string hintValueName)
+    {
+        var addresses = new List<string>();
+        addresses.AddRange(ParseAddressList(key.GetValue("NameServer") as string));
+        addresses.AddRange(ParseAddressList(key.GetValue("ProfileNameServer") as string));
+
+        var hint = key.GetValue(hintValueName) as string;
+        if (!string.IsNullOrWhiteSpace(hint))
+        {
+            using var subKey = key.OpenSubKey(hint);
+            if (subKey is not null)
+            {
+                addresses.AddRange(ParseAddressList(subKey.GetValue("NameServer") as string));
+                addresses.AddRange(ParseAddressList(subKey.GetValue("ProfileNameServer") as string));
+            }
+        }
+
+        return addresses
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+    }
+
+    private static void ClearProfileDnsRegistry(string adapterGuid, bool clearNameServerToo)
+    {
+        ClearRegistryKeyValues($@"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces\{adapterGuid}", "DhcpNetworkHint", clearNameServerToo);
+        ClearRegistryKeyValues($@"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters\Interfaces\{adapterGuid}", "DhcpV6NetworkHint", clearNameServerToo);
+    }
+
+    private static void ClearRegistryKeyValues(string keyPath, string hintValueName, bool clearNameServerToo)
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(keyPath, writable: true);
+            if (key is null)
+            {
+                return;
+            }
+
+            ClearKeyDnsValues(key, clearNameServerToo);
+
+            var hint = key.GetValue(hintValueName) as string;
+            if (!string.IsNullOrWhiteSpace(hint))
+            {
+                using var subKey = key.OpenSubKey(hint, writable: true);
+                if (subKey is not null)
+                {
+                    ClearKeyDnsValues(subKey, clearNameServerToo);
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort cleanup; ignore missing keys or permission failures.
+        }
+    }
+
+    private static void ClearKeyDnsValues(RegistryKey key, bool clearNameServerToo)
+    {
+        if (key.GetValue("ProfileNameServer") is not null)
+        {
+            key.SetValue("ProfileNameServer", string.Empty, RegistryValueKind.String);
+        }
+
+        if (clearNameServerToo && key.GetValue("NameServer") is not null)
+        {
+            key.SetValue("NameServer", string.Empty, RegistryValueKind.String);
+        }
     }
 
     public static async Task<(bool Success, string Message)> FlushDnsAsync()
